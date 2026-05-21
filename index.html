@@ -1,174 +1,420 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Forever 27 | Video Gift Portal</title>
-    <style>
-        :root { --primary: #6c5ce7; --bg: #f8f9fa; --success: #00b894; --home: #2d3436; }
-        body { font-family: 'Segoe UI', sans-serif; background: var(--bg); display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 15px; box-sizing: border-box; }
-        .container { background: white; width: 100%; max-width: 450px; padding: 2.5rem; border-radius: 30px; box-shadow: 0 20px 40px rgba(0,0,0,0.1); text-align: center; }
-        .logo { font-weight: bold; color: var(--primary); font-size: 1.8rem; margin-bottom: 0.5rem; }
-        .subtitle { color: #636e72; margin-bottom: 1.5rem; font-size: 0.9rem; }
-        
-        #upload-section, #receiver-section, #error-section, #loading-section, #preview-section { display: none; }
+import { useState, useEffect, useRef } from "react";
 
-        .video-wrapper { position: relative; width: 100%; background: #000; border-radius: 20px; overflow: hidden; box-shadow: 0 10px 25px rgba(0,0,0,0.2); margin-bottom: 20px; }
-        video { width: 100%; display: block; object-fit: contain; min-height: 250px; }
-        
-        .btn { background: var(--primary); color: white; border: none; padding: 1.1rem; border-radius: 50px; font-weight: 600; width: 100%; cursor: pointer; font-size: 1rem; text-decoration: none; display: inline-block; box-sizing: border-box; margin-bottom: 10px; transition: 0.3s; }
-        .btn-change { background: #636e72; font-size: 0.9rem; padding: 0.8rem; }
-        .btn-download { background: var(--success); display: none; }
-        .btn-home { background: var(--home); display: none; }
-        .btn:disabled { background: #b2bec3; opacity: 0.7; }
-        
-        /* PROGRESS BAR STYLING */
-        #progress-container { display: none; width: 100%; background-color: #eee; border-radius: 50px; height: 12px; margin-top: 15px; overflow: hidden; }
-        #progress-bar { width: 0%; height: 100%; background-color: var(--primary); transition: width 0.3s; }
-        #percentage { font-size: 1rem; font-weight: bold; color: var(--primary); margin-top: 10px; }
+// ─── CONFIGURATION ──────────────────────────────────────────────────────────
+const SUPABASE_URL = "https://uswpkudsudfbajickadl.supabase.co";
+const SUPABASE_ANON_KEY = "sb_publishable_6zazMS-5F-FdGkDkjPelpA_H1s9l_u7";
+const BUCKET = "videos";
+const EXPIRY_DAYS = 90;
 
-        #status { margin-top: 1.5rem; font-size: 0.9rem; font-weight: 600; min-height: 1.2em; }
-        #sync-message { display:none; background: #f1f0ff; color: #6c5ce7; padding: 20px; border-radius: 20px; border: 1px solid #6c5ce7; margin-bottom: 20px; text-align: left; }
-    </style>
-</head>
-<body>
+// ─── API HELPERS ─────────────────────────────────────────────────────────────
+async function supabaseFetch(path, options = {}) {
+  const res = await fetch(`${SUPABASE_URL}${path}`, {
+    ...options,
+    headers: {
+      apikey: SUPABASE_ANON_KEY,
+      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+      ...(options.headers || {}),
+    },
+  });
+  return res;
+}
 
-<div class="container">
-    <div class="logo">Forever 27</div>
-    <div class="subtitle">Design & Crafts</div>
+async function getGift(giftId) {
+  const res = await supabaseFetch(`/rest/v1/gifts?id=eq.${giftId}&select=*`);
+  const data = await res.json();
+  return data[0] || null;
+}
 
-    <div id="loading-section" style="display: block;"><div class="loader"></div><p>Syncing...</p></div>
+async function createGift(giftId) {
+  const res = await supabaseFetch(`/rest/v1/gifts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Prefer: "return=representation" },
+    body: JSON.stringify({ id: giftId, status: "pending" }),
+  });
+  const data = await res.json();
+  return data[0] || null;
+}
 
-    <div id="upload-section">
-        <p>Gift ID: <b id="displayId" style="color: var(--primary);"></b></p>
-        <div class="upload-box" onclick="document.getElementById('fileInput').click()" style="border: 2px dashed #dfe6e9; padding: 2rem; border-radius: 20px; cursor: pointer;">
-            <span>Tap to select video</span>
-            <input type="file" id="fileInput" accept="video/*" style="display:none">
+async function updateGift(giftId, videoPath, senderName, message) {
+  const expiresAt = new Date();
+  expiresAt.setDate(expiresAt.getDate() + EXPIRY_DAYS);
+  await supabaseFetch(`/rest/v1/gifts?id=eq.${giftId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      video_path: videoPath,
+      sender_name: senderName,
+      message,
+      status: "ready",
+      expires_at: expiresAt.toISOString(),
+    }),
+  });
+}
+
+async function deleteExpiredGift(giftId, videoPath) {
+  if (videoPath) {
+    await supabaseFetch(`/storage/v1/object/${BUCKET}/${videoPath}`, { method: "DELETE" });
+  }
+  await supabaseFetch(`/rest/v1/gifts?id=eq.${giftId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status: "expired", video_path: null }),
+  });
+}
+
+async function uploadVideo(giftId, file, onProgress) {
+  const ext = file.name.split(".").pop();
+  const path = `${giftId}/gift.${ext}`;
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.upload.addEventListener("progress", (e) => {
+      if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
+    });
+    xhr.addEventListener("load", () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve(path);
+      else reject(new Error("Upload failed"));
+    });
+    xhr.addEventListener("error", () => reject(new Error("Upload failed")));
+    xhr.open("POST", `${SUPABASE_URL}/storage/v1/object/${BUCKET}/${path}`);
+    xhr.setRequestHeader("apikey", SUPABASE_ANON_KEY);
+    xhr.setRequestHeader("Authorization", `Bearer ${SUPABASE_ANON_KEY}`);
+    xhr.send(file);
+  });
+}
+
+function getVideoUrl(path) {
+  return `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/${path}`;
+}
+
+function getGiftIdFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  return params.get("gift") || params.get("id") || window.location.pathname.split("/").filter(Boolean).pop();
+}
+
+function daysLeft(expiresAt) {
+  if (!expiresAt) return null;
+  const diff = new Date(expiresAt) - new Date();
+  return Math.max(0, Math.ceil(diff / (1000 * 60 * 60 * 24)));
+}
+
+async function downloadVideo(url, filename) {
+  try {
+    const res = await fetch(url);
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename || "gift-video.mp4";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(a.href);
+  } catch {
+    window.open(url, "_blank");
+  }
+}
+
+// ─── SCREENS ─────────────────────────────────────────────────────────────────
+
+function LoadingScreen() {
+  return (
+    <div style={styles.center}>
+      <div style={styles.spinner} />
+      <p style={{ color: "#b89a7a", marginTop: 16, fontFamily: "Georgia, serif" }}>Opening your gift…</p>
+    </div>
+  );
+}
+
+function UploadScreen({ giftId, onDone }) {
+  const [file, setFile] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [senderName, setSenderName] = useState("");
+  const [message, setMessage] = useState("");
+  const [progress, setProgress] = useState(0);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState("");
+  const inputRef = useRef();
+
+  function handleFile(f) {
+    if (!f) return;
+    if (!f.type.startsWith("video/")) { setError("Please choose a video file."); return; }
+    if (f.size > 200 * 1024 * 1024) { setError("Video must be under 200 MB."); return; }
+    setError("");
+    setFile(f);
+    setPreview(URL.createObjectURL(f));
+  }
+
+  function handleCancel() {
+    setFile(null);
+    setPreview(null);
+    setMessage("");
+    setSenderName("");
+    setError("");
+    if (inputRef.current) inputRef.current.value = "";
+  }
+
+  async function handleSubmit() {
+    if (!file) { setError("Please choose a video first."); return; }
+    setUploading(true);
+    setError("");
+    try {
+      const path = await uploadVideo(giftId, file, setProgress);
+      await updateGift(giftId, path, senderName.trim(), message.trim());
+      onDone();
+    } catch {
+      setError("Something went wrong. Please check your Supabase Storage policies.");
+      setUploading(false);
+    }
+  }
+
+  return (
+    <div style={styles.card}>
+      <div style={styles.ribbon}>🎁 Record a Gift</div>
+      <h1 style={styles.title}>Leave a video gift</h1>
+      <p style={styles.subtitle}>Upload a personal video message. The recipient will watch it when they scan this QR code.</p>
+
+      <div
+        style={{ ...styles.dropzone, ...(preview ? styles.dropzoneFilled : {}) }}
+        onClick={() => !preview && inputRef.current.click()}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => { e.preventDefault(); handleFile(e.dataTransfer.files[0]); }}
+      >
+        {preview ? (
+          <video src={preview} style={{ width: "100%", borderRadius: 12, maxHeight: 240, objectFit: "cover" }} muted controls />
+        ) : (
+          <>
+            <div style={styles.uploadIcon}>🎬</div>
+            <p style={{ margin: "8px 0 4px", fontWeight: 600, color: "#5a3e2b" }}>Tap to choose a video</p>
+            <p style={{ margin: 0, fontSize: 13, color: "#b89a7a" }}>or drag & drop · MP4, MOV, WebM · max 200 MB</p>
+          </>
+        )}
+      </div>
+      <input ref={inputRef} type="file" accept="video/*" style={{ display: "none" }} onChange={(e) => handleFile(e.target.files[0])} />
+
+      <input
+        style={styles.input}
+        placeholder="Your name (optional)"
+        value={senderName}
+        onChange={(e) => setSenderName(e.target.value)}
+        maxLength={60}
+      />
+      <textarea
+        style={{ ...styles.input, height: 80, resize: "vertical" }}
+        placeholder="A short message (optional)"
+        value={message}
+        onChange={(e) => setMessage(e.target.value)}
+        maxLength={300}
+      />
+
+      {error && <p style={styles.error}>{error}</p>}
+
+      {uploading ? (
+        <div style={styles.progressBar}>
+          <div style={{ ...styles.progressFill, width: `${progress}%` }} />
+          <span style={styles.progressLabel}>{progress}%</span>
         </div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+          <button style={styles.btn} onClick={handleSubmit}>Upload Gift Video ✉️</button>
+          {file && (
+            <button 
+              style={{ ...styles.btn, background: "#c0392b", fontSize: 14, padding: "10px" }} 
+              onClick={handleCancel}
+            >
+              Cancel / Change Video ✕
+            </button>
+          )}
+        </div>
+      )}
     </div>
+  );
+}
 
-    <div id="preview-section">
-        <h3>Confirm Video</h3>
-        <div class="video-wrapper"><video id="localPreview" controls playsinline></video></div>
-        <button class="btn" onclick="uploadVideo()" id="uploadBtn">Send to Recipient</button>
-        <button class="btn btn-change" id="changeBtn" onclick="document.getElementById('fileInput').click()">Change Video</button>
-        
-        <div id="progress-container"><div id="progress-bar"></div></div>
-        <div id="percentage"></div>
+function SuccessUploadScreen() {
+  return (
+    <div style={styles.card}>
+      <div style={{ fontSize: 64, textAlign: "center", marginBottom: 16 }}>🎉</div>
+      <h1 style={{ ...styles.title, textAlign: "center" }}>Gift recorded!</h1>
+      <p style={{ ...styles.subtitle, textAlign: "center" }}>
+        Your video has been saved. When the recipient scans this QR code, they'll see your gift.
+      </p>
+      <div style={styles.infoBox}>
+        <strong>Share the postcard</strong> — the QR code now holds your video message.
+        <br /><br />
+        ⏳ The video will be available for <strong>{EXPIRY_DAYS} days</strong>.
+      </div>
     </div>
+  );
+}
 
-    <div id="receiver-section">
-        <h3 id="receiver-title">A Gift for You! 🎁</h3>
-        <div id="sync-message">✨ <b>Almost Ready!</b><br>Preparing high-quality playback. Please wait and refresh.</div>
-        <div class="video-wrapper" id="video-container"><video id="cleanVideoPlayer" controls playsinline onerror="handleVideoError()"></video></div>
-        <a id="downloadBtn" href="#" class="btn btn-download">Save to Phone</a>
-        <a id="homeBtn" href="#" class="btn btn-home">Visit Forever 27 Home</a>
+function WatchScreen({ gift }) {
+  const videoUrl = getVideoUrl(gift.video_path);
+  const remaining = daysLeft(gift.expires_at);
+  const [downloading, setDownloading] = useState(false);
+
+  async function handleDownload() {
+    setDownloading(true);
+    const ext = gift.video_path?.split(".").pop() || "mp4";
+    const filename = `gift-from-${(gift.sender_name || "someone").replace(/\s+/g, "-").toLowerCase()}.${ext}`;
+    await downloadVideo(videoUrl, filename);
+    setDownloading(false);
+  }
+
+  return (
+    <div style={styles.card}>
+      <div style={styles.ribbon}>🎁 You have a gift!</div>
+      {gift.sender_name && (
+        <p style={{ textAlign: "center", color: "#b89a7a", fontFamily: "Georgia, serif", fontStyle: "italic", marginBottom: 4 }}>
+          From {gift.sender_name}
+        </p>
+      )}
+      <h1 style={{ ...styles.title, textAlign: "center", marginBottom: 4 }}>Your video gift</h1>
+      {gift.message && (
+        <p style={{ ...styles.subtitle, textAlign: "center", fontStyle: "italic" }}>"{gift.message}"</p>
+      )}
+
+      <video
+        src={videoUrl}
+        controls
+        autoPlay
+        style={{ width: "100%", borderRadius: 16, marginTop: 12, background: "#1a0e07" }}
+      />
+
+      <button
+        style={{
+          ...styles.btn,
+          marginTop: 14,
+          background: downloading ? "#6a9a79" : "#4a7c59",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 8,
+          opacity: downloading ? 0.8 : 1,
+        }}
+        onClick={handleDownload}
+        disabled={downloading}
+      >
+        {downloading ? "⏳ Downloading…" : "⬇️ Download Video"}
+      </button>
+
+      {remaining !== null && (
+        <div style={{
+          ...styles.infoBox,
+          marginTop: 14,
+          background: remaining <= 7 ? "#fff0e8" : "#fdebd0",
+          borderColor: remaining <= 7 ? "#e8a07a" : "#e8c99a",
+        }}>
+          {remaining <= 7
+            ? `⚠️ Expires in ${remaining} day${remaining === 1 ? "" : "s"}!`
+            : `⏳ Available for ${remaining} more days.`}
+        </div>
+      )}
     </div>
+  );
+}
 
-    <div id="error-section"><h3>Please Scan QR</h3></div>
-    <div id="status"></div>
-</div>
+function ExpiredScreen() {
+  return (
+    <div style={styles.card}>
+      <div style={{ fontSize: 56, textAlign: "center" }}>📦</div>
+      <h1 style={{ ...styles.title, textAlign: "center" }}>Gift expired</h1>
+      <p style={{ ...styles.subtitle, textAlign: "center" }}>
+        This video gift has been removed after {EXPIRY_DAYS} days.
+      </p>
+    </div>
+  );
+}
 
-<script>
-    const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyTwd-FafHoyaYkS7MagEJ13mEzOQb1p5ZATG-4r9fp-6Tgoh0oZlfYUhGAgpSh9pi-SQ/exec"; 
-    const CANVA_SITE_URL = "https://videogifts.my.canva.site"; 
+function SetupScreen() {
+  return (
+    <div style={styles.card}>
+      <h1 style={styles.title}>⚙️ Setup Required</h1>
+      <p style={styles.subtitle}>Check your <code>App.jsx</code> and Supabase Dashboard.</p>
+      <div style={styles.infoBox}>
+        Ensure your <strong>Storage Bucket</strong> is named <code>videos</code> and is set to <strong>Public</strong>.
+      </div>
+    </div>
+  );
+}
 
-    const params = new URLSearchParams(window.location.search);
-    const giftId = params.get('id');
-    const statusText = document.getElementById('status');
+// ─── MAIN APP ────────────────────────────────────────────────────────────────
 
-    window.onload = async function() {
-        if (!giftId) { hideAll(); document.getElementById('error-section').style.display = 'block'; return; }
-        checkStatus();
-    };
+export default function App() {
+  const [screen, setScreen] = useState("loading");
+  const [gift, setGift] = useState(null);
+  const giftId = getGiftIdFromUrl();
 
-    async function checkStatus() {
-        try {
-            const response = await fetch(SCRIPT_URL + "?id=" + giftId);
-            const result = await response.json();
-            document.getElementById('loading-section').style.display = 'none';
-            if (result.url) {
-                hideAll(); document.getElementById('receiver-section').style.display = 'block';
-                const fileId = result.url.split('/d/')[1].split('/')[0];
-                const stream = "https://drive.google.com/uc?export=download&id=" + fileId;
-                document.getElementById('cleanVideoPlayer').src = stream;
-                document.getElementById('downloadBtn').href = stream; document.getElementById('downloadBtn').style.display = "block";
-                document.getElementById('homeBtn').href = CANVA_SITE_URL; document.getElementById('homeBtn').style.display = "block";
-            } else {
-                hideAll(); document.getElementById('upload-section').style.display = 'block';
-                document.getElementById('displayId').innerText = "#" + giftId;
-            }
-        } catch (e) { statusText.innerText = "Error."; }
+  useEffect(() => {
+    if (!giftId || giftId === "video-gift-app") {
+      setScreen("setup");
+      return;
     }
 
-    document.getElementById('fileInput').onchange = function(e) {
-        const file = e.target.files[0];
-        if (file) { hideAll(); document.getElementById('preview-section').style.display = 'block'; document.getElementById('localPreview').src = URL.createObjectURL(file); }
-    };
+    (async () => {
+      try {
+        let g = await getGift(giftId);
+        if (!g) {
+          // If ID doesn't exist, create it and show upload
+          await createGift(giftId);
+          setScreen("upload");
+        } else if (g.status === "expired") {
+          setScreen("expired");
+        } else if (g.status === "ready") {
+          // Check for date expiry
+          if (g.expires_at && new Date(g.expires_at) < new Date()) {
+            await deleteExpiredGift(giftId, g.video_path);
+            setScreen("expired");
+          } else {
+            setGift(g);
+            setScreen("watch");
+          }
+        } else {
+          setScreen("upload");
+        }
+      } catch (err) {
+        console.error("Supabase Error:", err);
+        setScreen("setup");
+      }
+    })();
+  }, [giftId]);
 
-    async function uploadVideo() {
-        const fileInput = document.getElementById('fileInput');
-        const file = fileInput.files[0];
-        const uploadBtn = document.getElementById('uploadBtn');
-        const changeBtn = document.getElementById('changeBtn');
-        const progressBar = document.getElementById('progress-bar');
-        const progressContainer = document.getElementById('progress-container');
-        const percentageText = document.getElementById('percentage');
+  return (
+    <div style={styles.page}>
+      <div style={styles.bg} />
+      {screen === "loading"  && <LoadingScreen />}
+      {screen === "setup"    && <SetupScreen />}
+      {screen === "upload"   && <UploadScreen giftId={giftId} onDone={() => setScreen("uploaded")} />}
+      {screen === "uploaded" && <SuccessUploadScreen />}
+      {screen === "watch"    && gift && <WatchScreen gift={gift} />}
+      {screen === "expired"  && <ExpiredScreen />}
+    </div>
+  );
+}
 
-        // Lock Buttons
-        uploadBtn.disabled = true;
-        changeBtn.disabled = true;
-        changeBtn.style.opacity = "0.5";
-        changeBtn.style.pointerEvents = "none";
-        progressContainer.style.display = "block";
+// ─── STYLES ──────────────────────────────────────────────────────────────────
 
-        const reader = new FileReader();
-        reader.onload = function(e) {
-            const base64Data = e.target.result.split(',')[1];
-            const payload = JSON.stringify({ id: giftId, filename: file.name, mimeType: file.type, data: base64Data });
+const styles = {
+  page: { minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: "24px 16px", fontFamily: "'Segoe UI', sans-serif", position: "relative", background: "#fdf6ec" },
+  bg: { position: "fixed", inset: 0, background: "radial-gradient(ellipse at 30% 20%, #fde8c8 0%, #fdf6ec 60%, #f5e6d3 100%)", zIndex: 0 },
+  card: { position: "relative", zIndex: 1, background: "#fffdf8", border: "1.5px solid #e8d5b7", borderRadius: 24, padding: "32px 28px", maxWidth: 480, width: "100%", boxShadow: "0 8px 40px rgba(120,80,30,0.10)" },
+  ribbon: { display: "inline-block", background: "#d4874a", color: "#fff", fontSize: 13, fontWeight: 600, borderRadius: 20, padding: "4px 14px", marginBottom: 16 },
+  title: { fontSize: 26, fontWeight: 700, color: "#3b2410", margin: "0 0 8px", fontFamily: "Georgia, serif" },
+  subtitle: { fontSize: 15, color: "#8a6245", margin: "0 0 20px", lineHeight: 1.6 },
+  dropzone: { border: "2px dashed #d4b08a", borderRadius: 16, padding: "32px 16px", textAlign: "center", cursor: "pointer", marginBottom: 16, background: "#fdf0e0" },
+  dropzoneFilled: { padding: 8, background: "#1a0e07", borderColor: "#d4874a" },
+  uploadIcon: { fontSize: 40, marginBottom: 8 },
+  input: { width: "100%", padding: "12px 14px", borderRadius: 12, border: "1.5px solid #e0c9a8", fontSize: 15, background: "#fdf6ec", marginBottom: 12, boxSizing: "border-box" },
+  btn: { width: "100%", padding: "14px", background: "#d4874a", color: "#fff", border: "none", borderRadius: 14, fontSize: 16, fontWeight: 700, cursor: "pointer" },
+  progressBar: { height: 40, background: "#f0dfc5", borderRadius: 12, overflow: "hidden", position: "relative", display: "flex", alignItems: "center", justifyContent: "center" },
+  progressFill: { position: "absolute", left: 0, top: 0, height: "100%", background: "#d4874a", transition: "width 0.3s" },
+  progressLabel: { position: "relative", zIndex: 1, fontWeight: 700, color: "#3b2410" },
+  error: { color: "#c0392b", fontSize: 14, marginBottom: 12 },
+  infoBox: { background: "#fdebd0", border: "1px solid #e8c99a", borderRadius: 12, padding: "14px 16px", fontSize: 14, color: "#7a5030", lineHeight: 1.6 },
+  center: { display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: "60vh", zIndex: 1 },
+  spinner: { width: 40, height: 40, border: "3px solid #e8d5b7", borderTop: "3px solid #d4874a", borderRadius: "50%", animation: "spin 0.8s linear infinite" },
+};
 
-            const xhr = new XMLHttpRequest();
-            
-            // TRACK PROGRESS
-            xhr.upload.onprogress = function(event) {
-                if (event.lengthComputable) {
-                    const percentComplete = Math.round((event.loaded / event.total) * 100);
-                    progressBar.style.width = percentComplete + "%";
-                    percentageText.innerText = percentComplete + "% Uploaded";
-                    statusText.innerText = "Sending your gift to the cloud...";
-                }
-            };
-
-            xhr.onload = function() {
-                statusText.style.color = "var(--success)";
-                statusText.innerText = "✅ Sent! Redirecting to Forever 27...";
-                setTimeout(() => window.location.replace(CANVA_SITE_URL), 2000);
-            };
-
-            xhr.onerror = function() {
-                statusText.innerText = "❌ Upload failed. Try again.";
-                uploadBtn.disabled = false;
-                changeBtn.disabled = false;
-                changeBtn.style.opacity = "1";
-                changeBtn.style.pointerEvents = "auto";
-            };
-
-            xhr.open("POST", SCRIPT_URL, true);
-            // Note: mode 'no-cors' is not possible with XMLHttpRequest, but since 
-            // we are sending to Apps Script, it should work fine with standard settings.
-            xhr.send(payload);
-        };
-        reader.readAsDataURL(file);
-    }
-
-    function handleVideoError() {
-        document.getElementById('video-container').style.display = "none";
-        document.getElementById('sync-message').style.display = "block";
-    }
-
-    function hideAll() {
-        document.querySelectorAll('.container > div:not(.logo):not(.subtitle):not(#status)').forEach(div => div.style.display = 'none');
-    }
-</script>
-</body>
-</html>
+if (typeof document !== 'undefined') {
+  const styleTag = document.createElement("style");
+  styleTag.textContent = `@keyframes spin { to { transform: rotate(360deg); } }`;
+  document.head.appendChild(styleTag);
+}
